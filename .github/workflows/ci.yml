@@ -1,0 +1,27 @@
+name: Go Log Aggregator CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Run unit tests with race detector
+        run: go test -race -v ./...
+
+      - name: Build generator and processor binaries
+        run: |
+          go build ./generator
+          go build ./processor

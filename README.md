@@ -1,30 +1,35 @@
-# Distributed Log Ingestion & Analytics Engine
+# High-Throughput Concurrent Transaction Log Aggregator
 
-A high-concurrency log processing pipeline simulating national-scale financial transaction systems. Built with Go and Python, this engine demonstrates low-latency file I/O, goroutine worker pools, real-time REST API monitoring, and cross-language database persistence.
+Concurrent log ingestion and real-time operational telemetry service built in **Go** using a bounded goroutine worker pool, channel pipelines, PostgreSQL persistence, and a thread-safe REST metrics API. Serves as the upstream event producer for [`Fraud-Detection-Pipeline`](https://github.com/sreenithadamayapally83/Fraud-Detection-Pipeline).
 
-## Architecture & Tech Stack
+## End-to-End Pipeline Context
 
-* **Producer-Consumer Engine (Go):** Utilizes `sync.WaitGroup`, channels, and mutex locks to safely process 1.7M+ logs/second using a decoupled worker pool architecture.
-* **REST API (Go):** Exposes a real-time `net/http` endpoint (`/metrics`) for live monitoring of p50/p95/p99 latencies and failure counts.
-* **Persistence Layer (PostgreSQL):** Aggregated metrics are permanently logged to a relational database using Go's `database/sql` package with built-in fault tolerance.
-* **BI Consumer (Python):** A cross-language consumer utilizing `pandas` and `psycopg2` to query the SQL store and auto-generate executive `.xlsx` reports.
+```mermaid
+flowchart LR
+    A[Go Generator<br/>100k Events] --> B[Concurrent Worker Pool<br/>10 Goroutines + Channels]
+    B --> C[(PostgreSQL<br/>ingestion_metrics)]
+    B --> D[REST Telemetry API<br/>GET /metrics :8080]
+    B --> E[Downstream ETL<br/>Fraud-Detection-Pipeline]
+```
 
-## Core Engineering Achievements
-* **Unmatched Throughput:** Processes 100,000 transaction records in ~60ms (approx. 1.7 Million logs/sec) by heavily mitigating garbage collection overhead and leveraging `bufio`.
-* **Concurrency Mastery:** Replaced anti-pattern 1:1 thread spawning with a strict 10-worker concurrent pool, preventing memory leaks on massive datasets.
-* **Fault Tolerance:** Database connections gracefully degrade to terminal logging if the PostgreSQL instance goes offline, preventing complete system crashes.
+## Key Engineering Highlights
 
-## How to Run
+* **Bounded Goroutine Worker Pool:** Decouples disk I/O (`bufio.Scanner`) from parallel log parsing across `10` worker goroutines and `sync.WaitGroup` collectors, ingesting **100,000 structured transaction logs in ~57–61 ms** (~1.6M+ events/sec).
+* **Tail-Latency & Failure Telemetry:** Computes exact `p50`, `p95`, and `p99` processing latencies alongside `FAILURE` / `REJECTED` event counts, persisted to PostgreSQL (`ingestion_metrics`) and exposed live via `/metrics` (`sync.Mutex`-protected).
+* **Race-Verified Concurrency:** Validated via `go test -race ./...` in GitHub Actions CI.
 
-**1. Generate Simulated Transaction Logs**
-`go run ./generator/generator.go`
+## Quickstart
 
-**2. Spin Up the Ingestion Engine & REST API**
-`go get github.com/lib/pq`
-`go run ./processor/processor.go`
-*Engine runs continuously. View live metrics at `http://localhost:8080/metrics`.*
+```bash
+# 1. Generate 100,000 structured transaction logs
+go run generator/generator.go
 
-**3. Run the Cross-Language BI Consumer (Requires PostgreSQL)**
-`pip install pandas psycopg2-binary openpyxl`
-`python report_generator.py`
-*Outputs timestamped executive reports to the `/reports` directory.*
+# 2. Run concurrent aggregator, persist metrics to Postgres, and start :8080 API
+go run processor/processor.go
+
+# 3. Query live operational telemetry
+curl http://localhost:8080/metrics
+
+# 4. Run unit & race-detector tests
+go test -race -v ./...
+```

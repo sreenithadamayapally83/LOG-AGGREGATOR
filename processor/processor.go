@@ -26,27 +26,105 @@ type MetricsStore struct {
 }
 
 var globalMetrics MetricsStore
-var allLatencies []int
+
+func parseLogLine(line string) (status string, latency int, ok bool) {
+	parts := strings.Split(line, " | ")
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "STATUS:") {
+			status = strings.TrimPrefix(part, "STATUS:")
+		} else if strings.HasPrefix(part, "LATENCY:") {
+			latStr := strings.TrimSuffix(strings.TrimPrefix(part, "LATENCY:"), "ms")
+			if v, err := strconv.Atoi(latStr); err == nil && v >= 0 {
+				latency = v
+				ok = true
+			}
+		}
+	}
+	return status, latency, ok && status != ""
+}
 
 func worker(jobs <-chan string, latenciesChan chan<- int, failuresChan chan<- int, wg *sync.WaitGroup) {
 	defer wg.Done()
 	for line := range jobs {
-		parts := strings.Split(line, " | ")
-		if len(parts) >= 3 {
-			status := strings.TrimPrefix(parts[1], "STATUS:")
-			latencyStr := strings.TrimPrefix(parts[2], "LATENCY:")
-			latencyStr = strings.TrimSuffix(latencyStr, "ms")
-
-			latency, err := strconv.Atoi(latencyStr)
-			if err == nil {
-				latenciesChan <- latency
-			}
-
-			if status == "REJECTED" || status == "FAILURE" {
-				failuresChan <- 1
-			}
+		status, latency, ok := parseLogLine(line)
+		if !ok {
+			continue
+		}
+		latenciesChan <- latency
+		if status == "REJECTED" || status == "FAILURE" {
+			failuresChan <- 1
 		}
 	}
+}
+
+func processLogFile(filePath string, numWorkers int) (MetricsStore, time.Duration, error) {
+	start := time.Now()
+	file, err := os.Open(filePath)
+	if err != nil {
+		return MetricsStore{}, 0, err
+	}
+	defer file.Close()
+
+	jobs := make(chan string, 10000)
+	latenciesChan := make(chan int, 10000)
+	failuresChan := make(chan int, 10000)
+
+	var workerWg sync.WaitGroup
+	for i := 0; i < numWorkers; i++ {
+		workerWg.Add(1)
+		go worker(jobs, latenciesChan, failuresChan, &workerWg)
+	}
+
+	var allLatencies []int
+	var failureCount int
+	var collectorWg sync.WaitGroup
+	collectorWg.Add(2)
+
+	go func() {
+		defer collectorWg.Done()
+		for lat := range latenciesChan {
+			allLatencies = append(allLatencies, lat)
+		}
+	}()
+
+	go func() {
+		defer collectorWg.Done()
+		for range failuresChan {
+			failureCount++
+		}
+	}()
+
+	totalLogs := 0
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		jobs <- scanner.Text()
+		totalLogs++
+	}
+	close(jobs)
+
+	workerWg.Wait()
+	close(latenciesChan)
+	close(failuresChan)
+	collectorWg.Wait()
+
+	sort.Ints(allLatencies)
+	n := len(allLatencies)
+	var p50, p95, p99 float64
+	if n > 0 {
+		p50 = float64(allLatencies[int(float64(n)*0.50)])
+		p95 = float64(allLatencies[int(float64(n)*0.95)])
+		p99 = float64(allLatencies[int(float64(n)*0.99)])
+	}
+
+	result := MetricsStore{
+		TotalLogs:    totalLogs,
+		FailureCount: failureCount,
+		P50Latency:   p50,
+		P95Latency:   p95,
+		P99Latency:   p99,
+	}
+	return result, time.Since(start), scanner.Err()
 }
 
 func startRESTAPI() {
@@ -60,9 +138,11 @@ func startRESTAPI() {
 	http.ListenAndServe(":8080", nil)
 }
 
-func persistToPostgres() {
-	// IMPORTANT: Update this connection string with your local Postgres credentials
-	connStr := "user=postgres password=postgres dbname=postgres sslmode=disable"
+func persistToPostgres(m MetricsStore) {
+	connStr := os.Getenv("POSTGRES_DSN")
+	if connStr == "" {
+		connStr = "user=postgres password=postgres dbname=postgres sslmode=disable"
+	}
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
 		fmt.Printf("--> [WARN] Could not connect to PostgreSQL: %v\n", err)
@@ -70,7 +150,6 @@ func persistToPostgres() {
 	}
 	defer db.Close()
 
-	// Ensure our table exists
 	createTableQuery := `
 	CREATE TABLE IF NOT EXISTS ingestion_metrics (
 		id SERIAL PRIMARY KEY,
@@ -81,21 +160,16 @@ func persistToPostgres() {
 		p95_latency FLOAT,
 		p99_latency FLOAT
 	);`
-	_, err = db.Exec(createTableQuery)
-	if err != nil {
+	if _, err := db.Exec(createTableQuery); err != nil {
 		fmt.Printf("--> [WARN] Could not create table: %v\n", err)
 		return
 	}
 
-	// Insert the aggregated metrics
 	insertQuery := `
 	INSERT INTO ingestion_metrics (total_logs, failure_count, p50_latency, p95_latency, p99_latency)
 	VALUES ($1, $2, $3, $4, $5)`
 
-	_, err = db.Exec(insertQuery, globalMetrics.TotalLogs, globalMetrics.FailureCount,
-		globalMetrics.P50Latency, globalMetrics.P95Latency, globalMetrics.P99Latency)
-
-	if err != nil {
+	if _, err := db.Exec(insertQuery, m.TotalLogs, m.FailureCount, m.P50Latency, m.P95Latency, m.P99Latency); err != nil {
 		fmt.Printf("--> [WARN] Failed to insert metrics: %v\n", err)
 	} else {
 		fmt.Println("--> [SUCCESS] Metrics successfully persisted to PostgreSQL.")
@@ -105,73 +179,28 @@ func persistToPostgres() {
 func main() {
 	go startRESTAPI()
 
-	start := time.Now()
-	file, err := os.Open("transactions.log")
+	res, duration, err := processLogFile("transactions.log", 10)
 	if err != nil {
-		fmt.Println("Error opening file. Run generator.go first!")
+		fmt.Println("Error opening transactions.log. Run generator/generator.go first!")
 		return
 	}
-	defer file.Close()
 
-	jobs := make(chan string, 100000)
-	latenciesChan := make(chan int, 100000)
-	failuresChan := make(chan int, 100000)
-	var wg sync.WaitGroup
-
-	numWorkers := 10
-	for i := 0; i < numWorkers; i++ {
-		wg.Add(1)
-		go worker(jobs, latenciesChan, failuresChan, &wg)
-	}
-
-	go func() {
-		for lat := range latenciesChan {
-			allLatencies = append(allLatencies, lat)
-		}
-	}()
-
-	go func() {
-		for range failuresChan {
-			globalMetrics.mu.Lock()
-			globalMetrics.FailureCount++
-			globalMetrics.mu.Unlock()
-		}
-	}()
-
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		jobs <- scanner.Text()
-		globalMetrics.mu.Lock()
-		globalMetrics.TotalLogs++
-		globalMetrics.mu.Unlock()
-	}
-	close(jobs)
-
-	wg.Wait()
-	close(latenciesChan)
-	close(failuresChan)
-
-	sort.Ints(allLatencies)
-	n := len(allLatencies)
-	if n > 0 {
-		globalMetrics.mu.Lock()
-		globalMetrics.P50Latency = float64(allLatencies[int(float64(n)*0.50)])
-		globalMetrics.P95Latency = float64(allLatencies[int(float64(n)*0.95)])
-		globalMetrics.P99Latency = float64(allLatencies[int(float64(n)*0.99)])
-		globalMetrics.mu.Unlock()
-	}
-
-	duration := time.Since(start)
+	globalMetrics.mu.Lock()
+	globalMetrics.TotalLogs = res.TotalLogs
+	globalMetrics.FailureCount = res.FailureCount
+	globalMetrics.P50Latency = res.P50Latency
+	globalMetrics.P95Latency = res.P95Latency
+	globalMetrics.P99Latency = res.P99Latency
+	globalMetrics.mu.Unlock()
 
 	fmt.Println("--------------------------------------------------")
-	fmt.Printf("Processed %d logs in: %v\n", globalMetrics.TotalLogs, duration)
-	fmt.Printf("Critical Failures Found: %d\n", globalMetrics.FailureCount)
+	fmt.Printf("Processed %d logs in: %v\n", res.TotalLogs, duration)
+	fmt.Printf("Critical Failures Found: %d\n", res.FailureCount)
 	fmt.Printf("Latency Profile -> p50: %.0fms | p95: %.0fms | p99: %.0fms\n",
-		globalMetrics.P50Latency, globalMetrics.P95Latency, globalMetrics.P99Latency)
+		res.P50Latency, res.P95Latency, res.P99Latency)
 	fmt.Println("--------------------------------------------------")
 
-	// Persist to Database before blocking
-	persistToPostgres()
+	persistToPostgres(res)
 
 	fmt.Println("Engine running. Press Ctrl+C to terminate.")
 	select {}
