@@ -16,7 +16,7 @@ func TestParseRejectsBadLines(t *testing.T) {
 		"STATUS: SUCCESS LATENCY: -3ms",
 	}
 	for _, line := range bad {
-		if _, ok := parseLogLine(line); ok {
+		if _, _, ok := parseLogLine(line); ok {
 			t.Errorf("line %q should be rejected", line)
 		}
 	}
@@ -27,7 +27,7 @@ func TestEmptyFile(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0644); err != nil {
 		t.Fatal(err)
 	}
-	m, err := processLogFile(path, 4)
+	m, _, err := processLogFile(path, 4)
 	if err != nil || m.TotalLogs != 0 || m.P99Latency != 0 {
 		t.Errorf("unexpected result: total=%d err=%v", m.TotalLogs, err)
 	}
