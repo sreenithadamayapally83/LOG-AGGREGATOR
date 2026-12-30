@@ -17,7 +17,7 @@ flowchart LR
 * **Bounded Goroutine Worker Pool:** Decouples disk I/O (`bufio.Scanner`) from parallel log parsing across `10` worker goroutines and `sync.WaitGroup` collectors, ingesting **100,000 structured transaction logs in ~57–61 ms** (~1.6M+ events/sec).
 * **Tail-Latency & Failure Telemetry:** Computes exact `p50`, `p95`, and `p99` processing latencies alongside `FAILURE` / `REJECTED` event counts, persisted to PostgreSQL (`ingestion_metrics`) and exposed live via `/metrics` (`sync.Mutex`-protected).
 * **Race-Verified Concurrency:** Validated via `go test -race ./...` in GitHub Actions CI.
-
+> **Scope Note — Ingestion & Storage:** Reads a single log file generated from synthetic test data, persists only the aggregated run summary (not raw log lines) to PostgreSQL (`ingestion_metrics`), and exposes a read-only `GET /metrics` endpoint.
 ## Quickstart
 
 ```bash
