@@ -34,3 +34,4 @@ curl http://localhost:8080/metrics
 
 # 4. Run unit & race-detector tests
 go test -race -v ./...
+```
