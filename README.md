@@ -20,8 +20,6 @@ flowchart LR
 > **Scope Note — Ingestion & Storage:** Reads a single log file generated from synthetic test data, persists only the aggregated run summary (not raw log lines) to PostgreSQL (`ingestion_metrics`), and exposes a read-only `GET /metrics` endpoint.
 ## Quickstart
 
-## Quickstart
-
 ```bash
 # 1. Generate 100,000 structured transaction logs
 go run generator/generator.go
